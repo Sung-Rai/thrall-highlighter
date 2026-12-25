@@ -44,6 +44,9 @@ import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
 import net.runelite.api.NPC;
 import net.runelite.api.Renderable;
+import net.runelite.api.WorldView;
+import net.runelite.api.events.GameStateChanged;
+import net.runelite.api.events.GameTick;
 import net.runelite.api.events.NpcChanged;
 import net.runelite.api.events.NpcDespawned;
 import net.runelite.api.events.NpcSpawned;
@@ -113,6 +116,7 @@ public class thrallHighlighterPlugin extends Plugin implements RenderCallback
 	private final Set<NPC> activeThralls = Collections.newSetFromMap(new IdentityHashMap<>());
 	private final Map<NPC, Color> randomBaseColors = new IdentityHashMap<>();
 	private final Map<NPC, Color> randomOutlineColors = new IdentityHashMap<>();
+	private boolean rescanPending;
 
 	private boolean hideThralls;
 	private boolean outlineThralls;
@@ -136,7 +140,7 @@ public class thrallHighlighterPlugin extends Plugin implements RenderCallback
 		@Override
 		public Dimension render(Graphics2D graphics)
 		{
-			if (!outlineThralls)
+			if (!outlineThralls || rescanPending)
 			{
 				return null;
 			}
@@ -167,7 +171,7 @@ public class thrallHighlighterPlugin extends Plugin implements RenderCallback
 	protected void startUp() throws Exception
 	{
 		updateConfig();
-		initializeActiveThralls();
+		rescanThralls();
 		renderCallbackManager.register(this);
 		overlayManager.add(thrallOutlineOverlay);
 	}
@@ -177,9 +181,63 @@ public class thrallHighlighterPlugin extends Plugin implements RenderCallback
 	{
 		renderCallbackManager.unregister(this);
 		overlayManager.remove(thrallOutlineOverlay);
+		clearThralls();
+	}
+
+	private void clearThralls()
+	{
 		activeThralls.clear();
 		randomBaseColors.clear();
 		randomOutlineColors.clear();
+		rescanPending = true;
+	}
+
+	@Subscribe
+	public void onGameStateChanged(GameStateChanged e)
+	{
+		switch (e.getGameState())
+		{
+			case LOADING:
+				// Wait for the new scene's NPC list before drawing again.
+				rescanPending = true;
+				break;
+			case LOGIN_SCREEN:
+			case HOPPING:
+				clearThralls();
+				break;
+			default:
+				break;
+		}
+	}
+
+	@Subscribe
+	public void onGameTick(GameTick e)
+	{
+		if (rescanPending)
+		{
+			rescanThralls();
+		}
+
+		// Deaths and teleports can remove an NPC without a despawn event.
+		if (!activeThralls.isEmpty() && activeThralls.removeIf(npc -> !isInScene(npc)))
+		{
+			pruneRandomColors();
+		}
+	}
+
+	private void pruneRandomColors()
+	{
+		randomBaseColors.keySet().retainAll(activeThralls);
+		randomOutlineColors.keySet().retainAll(activeThralls);
+	}
+
+	private boolean isInScene(NPC npc)
+	{
+		WorldView view = npc.getWorldView();
+		// Both the world view and the NPC slot can be reused after a reload.
+		return view != null && client.getWorldView(view.getId()) == view
+			&& view.npcs().byIndex(npc.getIndex()) == npc
+			&& THRALL_IDS.contains(npc.getId());
 	}
 
 	@Subscribe
@@ -211,19 +269,23 @@ public class thrallHighlighterPlugin extends Plugin implements RenderCallback
 		}
 		else
 		{
-			activeThralls.remove(npc);
-			randomBaseColors.remove(npc);
-			randomOutlineColors.remove(npc);
+			removeThrall(npc);
 		}
 	}
 
 	@Subscribe
 	public void onNpcDespawned(NpcDespawned e)
 	{
-		NPC npc = e.getNpc();
-		activeThralls.remove(npc);
-		randomBaseColors.remove(npc);
-		randomOutlineColors.remove(npc);
+		removeThrall(e.getNpc());
+	}
+
+	private void removeThrall(NPC npc)
+	{
+		if (activeThralls.remove(npc))
+		{
+			randomBaseColors.remove(npc);
+			randomOutlineColors.remove(npc);
+		}
 	}
 
 	private void updateConfig()
@@ -254,16 +316,31 @@ public class thrallHighlighterPlugin extends Plugin implements RenderCallback
 		zombieThrallColor = applyOpacity(config.zombieThrallColor(), outlineOpacity);
 	}
 
-	private void initializeActiveThralls()
+	private void rescanThralls()
 	{
-		activeThralls.clear();
-		for (NPC npc : client.getWorldView(-1).npcs())
+		WorldView view = client.getTopLevelWorldView();
+		if (view == null)
 		{
-			if (THRALL_IDS.contains(npc.getId()))
+			rescanPending = true;
+			return;
+		}
+
+		// Compare by identity so survivors keep their colours even if other slots change.
+		Set<NPC> present = Collections.newSetFromMap(new IdentityHashMap<>());
+		for (NPC npc : view.npcs())
+		{
+			if (npc != null && THRALL_IDS.contains(npc.getId()))
 			{
-				activeThralls.add(npc);
+				present.add(npc);
 			}
 		}
+
+		if (activeThralls.removeIf(npc -> npc.getWorldView() == view && !present.contains(npc)))
+		{
+			pruneRandomColors();
+		}
+		activeThralls.addAll(present);
+		rescanPending = false;
 	}
 
 	@Provides
